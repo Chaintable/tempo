@@ -9,7 +9,7 @@ use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_rpc_types_eth::Header;
 use evm2::{
     Inspector, InspectorConfig,
-    evm::Db,
+    evm::{Database, Db},
     interpreter::{Interpreter, Message, MessageKind, MessageResult, opcode::op},
 };
 use evm2_inspectors::tracing::{CallTraceArena, TracingInspector, TracingInspectorConfig};
@@ -39,7 +39,7 @@ use tempo_evm::{TempoEvmConfig, TempoEvmTypes};
 use tempo_precompiles::storage::StorageActions;
 use tempo_primitives::transaction::Call;
 
-use crate::debank_trace::*;
+use crate::{debank_trace::*, projection::Projection};
 
 fn trace_execution_error<E: FromEthApiError>(error: BlockExecutionError) -> E {
     // FromEthApiError erases block-execution details into InternalEthError.
@@ -533,10 +533,19 @@ where
             size: None,
         };
 
+        let projection = Projection::new(
+            self.eth_api.provider().chain_spec().chain().id(),
+            block.number(),
+            block.hash(),
+        );
+
         // Genesis block: synthetic txs from chain spec
         if block.number() == 0 {
             let chain_spec = self.eth_api.provider().chain_spec();
             let genesis = chain_spec.genesis();
+            for address in genesis.alloc.keys() {
+                projection.check(*address, "genesis")?;
+            }
             let mut state_diff: BlockStorageDiff = genesis.into();
             state_diff.hash = block.state_root();
             let (transactions, traces) = build_genesis_txs_and_traces(genesis);
@@ -703,6 +712,7 @@ where
                     .await?;
                 let mut replay_database = StateProviderDatabase::new(parent_state.into_evm_state_provider());
                 let mut evm = BlockExecutorFactory::evm_with_env(eth_api.evm_config(), Db::new(&mut replay_database), evm_env);
+                let spec = evm.config_spec_id();
                 let storage_actions = StorageActions::enabled();
                 evm.ext_mut().actions = storage_actions.clone();
                 let non_creditable_slots = evm.ext_mut().non_creditable_slots.clone();
@@ -833,6 +843,13 @@ where
                 }
 
                 let bundle_state = execution_result.state;
+                let mut replay_rows = Vec::new();
+                for (address, account) in &bundle_state.state {
+                    projection.check(*address, "replay")?;
+                    if let Some(row) = projection.change(*address, account.original_info.as_ref(), account.info.as_ref(), spec)? {
+                        replay_rows.push(row);
+                    }
+                }
                 let change_addresses = get_storage_contracts_from_bundle(&bundle_state);
                 let destroyed_addresses = bundle_state
                     .state
@@ -842,7 +859,7 @@ where
                             .then_some(*address)
                     })
                     .collect::<HashSet<_>>();
-                let replayed_state_diff =
+                let mut replayed_state_diff =
                     get_storage_diffs_from_bundle(bundle_state, &mut replay_database);
 
                 let account_changesets = eth_api
@@ -853,11 +870,23 @@ where
                     .provider()
                     .storage_changeset(block.number())
                     .map_err(Eth::Error::from_eth_err)?;
-                let canonical_state_diff = get_storage_diffs_from_changesets(
+                for address in &destroyed_addresses { projection.check(*address, "destroyed")?; }
+                for (key, _) in &storage_changesets { projection.check(key.address(), "storage_changeset")?; }
+                let mut post_db = StateProviderDatabase::new(post_state.into_evm_state_provider());
+                let mut canonical_rows = Vec::new();
+                for entry in &account_changesets {
+                    projection.check(entry.address, "account_changeset")?;
+                    let before = entry.info.clone().map(Into::into);
+                    let after = post_db.get_account(&entry.address).map_err(Eth::Error::from_eth_err)?;
+                    if let Some(row) = projection.change(entry.address, before.as_ref(), after.as_ref(), spec)? {
+                        canonical_rows.push(row);
+                    }
+                }
+                let mut canonical_state_diff = get_storage_diffs_from_changesets(
                     account_changesets,
                     storage_changesets,
                     &destroyed_addresses,
-                    StateProviderDatabase::new(post_state.into_evm_state_provider()),
+                    post_db,
                 )
                 .map_err(|err| {
                     trace_execution_error::<Eth::Error>(BlockExecutionError::msg(format!(
@@ -866,6 +895,8 @@ where
                     )))
                 })?;
 
+                projection.append(&mut replayed_state_diff, replay_rows)?;
+                projection.append(&mut canonical_state_diff, canonical_rows)?;
                 if replayed_state_diff != canonical_state_diff {
                     let replayed_hash = keccak256(alloy_rlp::encode(&replayed_state_diff));
                     let canonical_hash = keccak256(alloy_rlp::encode(&canonical_state_diff));
@@ -958,7 +989,6 @@ where
 // jsonrpsee server trait implementation
 // ---------------------------------------------------------------------------
 
-#[async_trait::async_trait]
 impl<Eth> crate::DebankTraceApiServer for DebankTraceBlock<Eth>
 where
     Eth: EthApiTypes
