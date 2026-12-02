@@ -37,6 +37,7 @@ mod follow;
 mod overrides;
 pub mod p2p_proxy;
 pub mod payload_bench;
+pub mod projection_baseline;
 pub mod regenesis;
 pub mod shadow_replay;
 mod snapshot_download;

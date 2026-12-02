@@ -46,6 +46,7 @@ evm2-inspectors = { workspace = true }
 tempo-evm = { workspace = true, features = ["rpc"] }
 tempo-precompiles.workspace = true
 tempo-primitives.workspace = true
+tempo-chainspec.workspace = true
 # Serde
 serde = { workspace = true }
 
@@ -60,5 +61,4 @@ tracing = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-tempo-chainspec.workspace = true
 tempo-precompiles = { workspace = true, features = ["test-utils"] }

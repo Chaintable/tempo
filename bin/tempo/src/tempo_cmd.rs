@@ -84,6 +84,9 @@ pub enum TempoSubcommand {
     /// Patch a virgin block-0 database to use a new genesis header.
     Regenesis(Box<regenesis::Regenesis<TempoChainSpecParser>>),
 
+    /// Verify the Tempo projection namespace is unoccupied before activation.
+    ProjectionBaseline(Box<crate::projection_baseline::ProjectionBaseline>),
+
     /// Replay historical canonical blocks under candidate hardfork rules.
     ShadowReplay(Box<shadow_replay::ShadowReplay>),
 
@@ -145,6 +148,11 @@ impl ExtendedCommand for TempoSubcommand {
             }
             #[cfg(feature = "corpus")]
             Self::Corpus(cmd) => {
+                let runtime = runner.runtime();
+                runner.run_blocking_until_ctrl_c(cmd.execute(runtime))?;
+                Ok(())
+            }
+            Self::ProjectionBaseline(cmd) => {
                 let runtime = runner.runtime();
                 runner.run_blocking_until_ctrl_c(cmd.execute(runtime))?;
                 Ok(())
