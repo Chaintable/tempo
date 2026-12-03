@@ -9,11 +9,11 @@ use std::{
 use alloy_primitives::{Address, B256, Bytes, U256, map::HashMap};
 use evm2::{
     bytecode::Bytecode,
-    evm::{AccountInfo, SystemTx},
+    evm::{AccountInfo, SystemTx, TxResult},
 };
-use invariants_core::Views;
+use invariants_core::{Call, Outcome, Simulate, Views};
 use reth_evm::{ConfigureEvm as _, Database};
-use tempo_evm::{TempoEvm, TempoEvmConfig, TempoEvmEnv};
+use tempo_evm::{TempoEvm, TempoEvmConfig, TempoEvmEnv, TempoEvmTypes};
 
 use crate::state::{Net, PreStateDb, Reader};
 
@@ -52,57 +52,69 @@ impl<'a> EvmViews<'a> {
         }
     }
 
-    /// The output of `call`. `Ok(None)` when nothing answers: its target has no code, or the call
-    /// read a key the pre-state lacks. `Err` when the call reverts or halts.
+    /// How `call` ended. `Ok(None)` when nothing answers: its target has no code, or the call read
+    /// a key the pre-state lacks. `Err` when the EVM could not run it.
     fn call_one(&mut self, call: &Call) -> Output {
         if let Some(output) = self.view_cache.get(call, self.before) {
             return output;
         }
-        let (target, input) = call;
         // The EVM caches what it loads, so a call reaches the database for every key it reads
         // only on an empty cache.
-        let cache = &mut self.evm.overlay_db_mut().cache;
-        cache.accounts.clear();
-        cache.storage.clear();
+        self.clear_overlay();
         self.pre_state.restore_missed(false);
-        let result = self
-            .evm
-            .system_call(SystemTx::new(*target, input.clone()).with_caller(Address::ZERO));
+        let result = self.evm.system_call(system_tx(call));
         let output = if self.pre_state.missed() {
             Ok(None)
         } else {
-            let failed = |reason| ViewFailed {
-                selector: input
-                    .get(..4)
-                    .map(Bytes::copy_from_slice)
-                    .unwrap_or_default(),
-                target: *target,
-                reason,
-            };
             match result {
-                Err(err) => Err(failed(err.to_string())),
-                Ok(executed) if !executed.result().is_success() => {
-                    Err(failed(format!("{:?}", executed.result())))
-                }
-                Ok(executed) => {
-                    Ok(Some(executed.result().output.clone()).filter(|o| !o.is_empty()))
-                }
+                Err(err) => Err(ViewFailed::new(call, err)),
+                Ok(executed) => Ok(outcome(executed.result())),
             }
         };
-        let mut reads = self.reads.take();
+        let mut reads = self.reads.borrow_mut();
         reads.sort_unstable();
         reads.dedup();
         self.view_cache
-            .insert(call, self.before, output.clone(), reads);
+            .insert(call, self.before, output.clone(), &reads);
+        reads.clear();
         output
+    }
+
+    /// Drops what the EVM loaded and wrote since it was last cleared.
+    fn clear_overlay(&mut self) {
+        let cache = &mut self.evm.overlay_db_mut().cache;
+        cache.accounts.clear();
+        cache.storage.clear();
+    }
+}
+
+/// The system call that makes `call`.
+fn system_tx(call: &Call) -> SystemTx {
+    SystemTx::new(call.to, call.input.clone()).with_caller(call.from.unwrap_or(Address::ZERO))
+}
+
+/// How an executed call ended, with an empty return as no answer, since no view returns nothing.
+fn outcome(result: &TxResult<TempoEvmTypes>) -> Option<Outcome> {
+    if result.is_success() {
+        Some(result.output.clone())
+            .filter(|o| !o.is_empty())
+            .map(Outcome::Return)
+    } else if result.is_revert() {
+        Some(Outcome::Revert(result.output.clone()))
+    } else {
+        Some(Outcome::Halt)
     }
 }
 
 impl Views for EvmViews<'_> {
     type Error = ViewFailed;
 
-    fn call(&mut self, calls: &[Call]) -> Result<Vec<Option<Bytes>>, ViewFailed> {
-        calls.iter().map(|call| self.call_one(call)).collect()
+    fn call(&mut self, calls: &[Call]) -> Result<Vec<Option<Outcome>>, ViewFailed> {
+        let mut answers = Vec::with_capacity(calls.len());
+        for call in calls {
+            answers.push(self.call_one(call)?);
+        }
+        Ok(answers)
     }
 
     /// The seeded pre-state may hold only the accounts and slots execution touched.
@@ -111,21 +123,49 @@ impl Views for EvmViews<'_> {
     }
 }
 
+/// Runs the calls on the EVM's own overlay, cleared before and after, so nothing persists and
+/// nothing is cached: an answer depends on the calls before it.
+impl Simulate for EvmViews<'_> {
+    fn simulate(&mut self, calls: &[Call]) -> Result<Vec<Option<Outcome>>, ViewFailed> {
+        self.clear_overlay();
+        self.pre_state.restore_missed(false);
+        let answers = calls
+            .iter()
+            .map(|call| {
+                // A call that read a key the pre-state lacks leaves the state after it unknown, so
+                // neither it nor any call after it is answered.
+                if self.pre_state.missed() {
+                    return Ok(None);
+                }
+                match self.evm.system_call(system_tx(call)) {
+                    Ok(executed) => {
+                        Ok(outcome(&executed.commit()).filter(|_| !self.pre_state.missed()))
+                    }
+                    Err(_) if self.pre_state.missed() => Ok(None),
+                    Err(err) => Err(ViewFailed::new(call, err)),
+                }
+            })
+            .collect();
+        self.clear_overlay();
+        self.reads.borrow_mut().clear();
+        answers
+    }
+}
+
 /// The view calls a block's steps made, with their outputs, indexed by what each read: storage
-/// slots, and accounts as `None`. A transaction step undoes only the calls that read what it
-/// changed, so only those and calls not made before are read again after it.
+/// slots, and accounts as `None`. A step undoes only the calls that read what it changed, so only
+/// those and calls not made before are read again after it.
 #[derive(Default)]
 pub(crate) struct ViewCache(RefCell<Calls>);
 
 impl ViewCache {
-    /// Advances to the next transaction step, which made `net`'s changes, undoing the calls that
-    /// read a slot or account it changed.
+    /// Advances to the next step, which made `net`'s changes, undoing the calls that read a slot or
+    /// account it changed.
     pub(crate) fn advance(&self, net: &Net) {
         let calls = &mut *self.0.borrow_mut();
         calls.step += 1;
         calls.before.clear();
-        for address in net.addresses() {
-            let account = net.get(address).expect("the span changed it");
+        for (address, account) in net.accounts() {
             let slots = account.changed_slots().map(|(slot, _)| Some(*slot));
             for read in account.changed().then_some(None).into_iter().chain(slots) {
                 for call in calls.readers.remove(&(*address, read)).unwrap_or_default() {
@@ -151,30 +191,27 @@ impl ViewCache {
         output.cloned()
     }
 
-    fn insert(&self, call: &Call, before: bool, output: Output, reads: Vec<Read>) {
+    fn insert(&self, call: &Call, before: bool, output: Output, reads: &[Read]) {
         let calls = &mut *self.0.borrow_mut();
         if before {
             calls.before.insert(call.clone(), output);
             return;
         }
-        for read in reads {
+        for &read in reads {
             calls.readers.entry(read).or_default().push(call.clone());
         }
         calls.after.insert(call.clone(), (calls.step, output));
     }
 }
 
-/// A view call: a target and its input.
-type Call = (Address, Bytes);
-
-type Output = Result<Option<Bytes>, ViewFailed>;
+type Output = Result<Option<Outcome>, ViewFailed>;
 
 /// A storage slot or, as `None`, an account, that a view call read.
 type Read = (Address, Option<U256>);
 
 #[derive(Default)]
 struct Calls {
-    /// The transaction step being checked, counted from the block's first.
+    /// The step being checked, counted from the block's first.
     step: u64,
     /// Outputs on the state after it, with the step each was read at.
     after: HashMap<Call, (u64, Output)>,
@@ -258,7 +295,7 @@ impl Database for PreView<'_> {
     }
 }
 
-/// A view call that reverted, halted or could not run.
+/// A view call the EVM could not run.
 #[derive(Debug, Clone)]
 pub(super) struct ViewFailed {
     selector: Bytes,
@@ -267,9 +304,16 @@ pub(super) struct ViewFailed {
 }
 
 impl ViewFailed {
-    /// The contract the call was made to.
-    pub(super) fn target(&self) -> Address {
-        self.target
+    fn new(call: &Call, reason: impl Display) -> Self {
+        Self {
+            selector: call
+                .input
+                .get(..4)
+                .map(Bytes::copy_from_slice)
+                .unwrap_or_default(),
+            target: call.to,
+            reason: reason.to_string(),
+        }
     }
 }
 
