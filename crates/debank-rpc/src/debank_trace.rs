@@ -541,11 +541,11 @@ fn build_trace_node(
         };
         debank_node.trace.subtraces += 1;
         let mut selfdestruct_trace = DebankTrace {
-            from_addr: node.trace.selfdestruct_address.unwrap_or_default(),
-            to_addr: node.trace.selfdestruct_refund_target.unwrap_or_default(),
+            from_addr: node.trace.selfdestruct_address().unwrap_or_default(),
+            to_addr: node.trace.selfdestruct_refund_target().unwrap_or_default(),
             value: node
                 .trace
-                .selfdestruct_transferred_value
+                .selfdestruct_transferred_value()
                 .unwrap_or_default(),
             trace_address: selfdestruct_ta,
             parent_trace_id: id,
